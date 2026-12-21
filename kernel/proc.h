@@ -93,6 +93,8 @@ struct vma {
   struct file *file; // 由 filedup() 保留的文件引用
 };
 
+struct usyscall;   // memlayout.h
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -112,9 +114,32 @@ struct proc {
   uint64 sz;                   // Size of process memory (bytes)
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
+  struct usyscall *usyscall;   // 任务一：只读共享的 USYSCALL 页 (ugetpid)
   struct context context;      // swtch() here to run process
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
   struct vma vmas[NVMA];       // mmap() 创建的 VMA 表。
+
+  // 任务一：strace 风格系统调用跟踪掩码（位 n 置 1 表示跟踪第 n 号调用）
+  uint64 trace_mask;
+  // 任务一：interpose 沙箱：syscall_mask 位图中置 1 的调用被禁止；
+  // allowed_path 为 "-" 表示不设路径例外，否则 open/exec 该路径被放行。
+  uint64 syscall_mask;
+  char allowed_path[MAXPATH];
+
+  // 任务一：alarm 定时器（traps 实验）
+  int alarm_interval;          // 0 表示未启用
+  int alarm_ticks;             // 距上次触发经过的 tick 数
+  uint64 alarm_handler;        // 用户态处理函数地址
+  int alarm_active;            // 1 表示处理函数尚未 sigreturn
+  struct trapframe alarm_tf;   // 被打断时的用户寄存器现场
+
+  // 任务一：MLFQ 多级反馈队列调度
+  int mlfq_level;              // 当前所在队列 0..NMLFQ-1（0 最高）
+  int mlfq_ticks;              // 在当前队列已用完的时间片 tick
+  uint64 mlfq_seq;             // 入队序号（同级按序号 FIFO）
+
+  // 任务一：把进程绑定到某个 CPU（lock 实验的 cpupin）
+  struct cpu *pincpu;
 };

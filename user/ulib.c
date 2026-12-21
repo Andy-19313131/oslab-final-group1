@@ -3,6 +3,7 @@
 #include "kernel/fcntl.h"
 #include "kernel/riscv.h"
 #include "kernel/vm.h"
+#include "kernel/memlayout.h"
 #include "user/user.h"
 
 //
@@ -157,5 +158,13 @@ sbrk(int n) {
 char *
 sbrklazy(int n) {
   return sys_sbrk(n, SBRK_LAZY);
+}
+
+// 任务一：直接从共享只读页 USYSCALL 读取 pid，无需陷入内核。
+int
+ugetpid(void)
+{
+  struct usyscall *u = (struct usyscall *)USYSCALL;
+  return u->pid;
 }
 

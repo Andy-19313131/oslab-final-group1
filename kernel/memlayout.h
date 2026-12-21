@@ -54,9 +54,19 @@
 //   fixed-size stack
 //   expandable heap
 //   ...
+//   USYSCALL (read-only page, pid for ugetpid())
 //   TRAPFRAME (p->trapframe, used by the trampoline)
 //   TRAMPOLINE (the same page as in the kernel)
 #define TRAPFRAME (TRAMPOLINE - PGSIZE)
+#define USYSCALL (TRAPFRAME - PGSIZE)
+
+// 任务一/四：只读的用户态系统调用数据页，ugetpid() 直接读其中的 pid。
+// trampoline.S 也会包含本头文件，对汇编器隐藏 C 结构体定义。
+#ifndef __ASSEMBLER__
+struct usyscall {
+  int pid;
+};
+#endif
 
 // mmaptest 的示例地址从 0xC0000000 开始。
 // 该区域远离普通 heap，并低于 TRAPFRAME/TRAMPOLINE。

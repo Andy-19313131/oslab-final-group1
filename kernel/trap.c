@@ -81,8 +81,22 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
-    yield();
+  if(which_dev == 2){
+    // 任务一：用户态定时器。每来一个时钟 tick 计数一次，
+    // 到达间隔时保存用户上下文并跳到 handler 执行。
+    if(p->alarm_interval > 0 && p->alarm_active == 0){
+      p->alarm_ticks++;
+      if(p->alarm_ticks >= p->alarm_interval){
+        p->alarm_ticks = 0;
+        p->alarm_active = 1;
+        p->alarm_tf = *p->trapframe;
+        p->trapframe->epc = p->alarm_handler;
+      }
+    }
+    // 任务一：MLFQ 记账；只有时间片耗尽才让出 CPU。
+    if(mlfq_tick(p))
+      yield();
+  }
 
   prepare_return();
 
@@ -167,6 +181,9 @@ clockintr()
   if(cpuid() == 0){
     acquire(&tickslock);
     ticks++;
+    // 任务一：周期提升优先级，防止低优先级队列饥饿。
+    if(ticks % MLFQ_BOOST_TICKS == 0)
+      mlfq_boost();
     wakeup(&ticks);
     release(&tickslock);
   }

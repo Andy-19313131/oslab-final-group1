@@ -103,36 +103,119 @@ extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
 extern uint64 sys_mmap(void);
 extern uint64 sys_munmap(void);
-
+extern uint64 sys_trace(void);
+extern uint64 sys_interpose(void);
+extern uint64 sys_sigalarm(void);
+extern uint64 sys_sigreturn(void);
+extern uint64 sys_symlink(void);
+extern uint64 sys_pgpte(void);
+extern uint64 sys_kpgtbl(void);
+extern uint64 sys_rwlktest(void);
+extern uint64 sys_cpupin(void);
+extern uint64 sys_sysinfo(void);
+extern uint64 sys_setprio(void);
+extern uint64 sys_getprio(void);
+extern uint64 sys_ksuperstat(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
 static uint64 (*syscalls[])(void) = {
-[SYS_fork]    sys_fork,
-[SYS_exit]    sys_exit,
-[SYS_wait]    sys_wait,
-[SYS_pipe]    sys_pipe,
-[SYS_read]    sys_read,
-[SYS_kill]    sys_kill,
-[SYS_exec]    sys_exec,
-[SYS_fstat]   sys_fstat,
-[SYS_chdir]   sys_chdir,
-[SYS_dup]     sys_dup,
-[SYS_getpid]  sys_getpid,
-[SYS_sbrk]    sys_sbrk,
-[SYS_pause]   sys_pause,
-[SYS_uptime]  sys_uptime,
-[SYS_open]    sys_open,
-[SYS_write]   sys_write,
-[SYS_mknod]   sys_mknod,
-[SYS_unlink]  sys_unlink,
-[SYS_link]    sys_link,
-[SYS_mkdir]   sys_mkdir,
-[SYS_close]   sys_close,
-[SYS_mmap]    sys_mmap,
-[SYS_munmap]  sys_munmap,
-
+[SYS_fork]       sys_fork,
+[SYS_exit]       sys_exit,
+[SYS_wait]       sys_wait,
+[SYS_pipe]       sys_pipe,
+[SYS_read]       sys_read,
+[SYS_kill]       sys_kill,
+[SYS_exec]       sys_exec,
+[SYS_fstat]      sys_fstat,
+[SYS_chdir]      sys_chdir,
+[SYS_dup]        sys_dup,
+[SYS_getpid]     sys_getpid,
+[SYS_sbrk]       sys_sbrk,
+[SYS_pause]      sys_pause,
+[SYS_uptime]     sys_uptime,
+[SYS_open]       sys_open,
+[SYS_write]      sys_write,
+[SYS_mknod]      sys_mknod,
+[SYS_unlink]     sys_unlink,
+[SYS_link]       sys_link,
+[SYS_mkdir]      sys_mkdir,
+[SYS_close]      sys_close,
+[SYS_mmap]       sys_mmap,
+[SYS_munmap]     sys_munmap,
+[SYS_trace]      sys_trace,
+[SYS_interpose]  sys_interpose,
+[SYS_sigalarm]   sys_sigalarm,
+[SYS_sigreturn]  sys_sigreturn,
+[SYS_symlink]    sys_symlink,
+[SYS_pgpte]      sys_pgpte,
+[SYS_kpgtbl]     sys_kpgtbl,
+[SYS_rwlktest]   sys_rwlktest,
+[SYS_cpupin]     sys_cpupin,
+[SYS_sysinfo]    sys_sysinfo,
+[SYS_setprio]    sys_setprio,
+[SYS_getprio]    sys_getprio,
+[SYS_ksuperstat] sys_ksuperstat,
 };
+
+// 供 trace 使用的系统调用名表。
+static char *syscall_names[] = {
+[SYS_fork]       "fork",
+[SYS_exit]       "exit",
+[SYS_wait]       "wait",
+[SYS_pipe]       "pipe",
+[SYS_read]       "read",
+[SYS_kill]       "kill",
+[SYS_exec]       "exec",
+[SYS_fstat]      "fstat",
+[SYS_chdir]      "chdir",
+[SYS_dup]        "dup",
+[SYS_getpid]     "getpid",
+[SYS_sbrk]       "sbrk",
+[SYS_pause]      "pause",
+[SYS_uptime]     "uptime",
+[SYS_open]       "open",
+[SYS_write]      "write",
+[SYS_mknod]      "mknod",
+[SYS_unlink]     "unlink",
+[SYS_link]       "link",
+[SYS_mkdir]      "mkdir",
+[SYS_close]      "close",
+[SYS_mmap]       "mmap",
+[SYS_munmap]     "munmap",
+[SYS_trace]      "trace",
+[SYS_interpose]  "interpose",
+[SYS_sigalarm]   "sigalarm",
+[SYS_sigreturn]  "sigreturn",
+[SYS_symlink]    "symlink",
+[SYS_pgpte]      "pgpte",
+[SYS_kpgtbl]     "kpgtbl",
+[SYS_rwlktest]   "rwlktest",
+[SYS_cpupin]     "cpupin",
+[SYS_sysinfo]    "sysinfo",
+[SYS_setprio]    "setprio",
+[SYS_getprio]    "getprio",
+[SYS_ksuperstat] "ksuperstat",
+};
+
+// 沙箱策略检查：p->syscall_mask 的 bit num 为 1 表示禁止调用该系统调用。
+// 若该禁用调用是 open/exec 且允许路径不为 "-"，则路径与 allowed_path
+// 完全一致时放行。
+static int
+interpose_allows(struct proc *p, int num)
+{
+  char path[MAXPATH];
+
+  if((p->syscall_mask & (1ULL << num)) == 0)
+    return 1;
+  if((num == SYS_open || num == SYS_exec) &&
+     strncmp(p->allowed_path, "-", MAXPATH) != 0){
+    if(fetchstr(p->trapframe->a0, path, sizeof(path)) >= 0 &&
+       strncmp(path, p->allowed_path, MAXPATH) == 0)
+      return 1;
+  }
+  return 0;
+}
 
 void
 syscall(void)
@@ -142,9 +225,17 @@ syscall(void)
 
   num = p->trapframe->a7;
   if(num > 0 && num < NELEM(syscalls) && syscalls[num]) {
+    // 沙箱先于实际调用生效：被拦截的调用直接返回 -1。
+    if(!interpose_allows(p, num)){
+      p->trapframe->a0 = -1;
+      return;
+    }
     // Use num to lookup the system call function for num, call it,
     // and store its return value in p->trapframe->a0
     p->trapframe->a0 = syscalls[num]();
+    if(p->trace_mask & (1UL << num))
+      printf("%d: syscall %s -> %d\n", p->pid, syscall_names[num],
+             (int)p->trapframe->a0);
   } else {
     printf("%d %s: unknown sys call %d\n",
             p->pid, p->name, num);

@@ -20,6 +20,25 @@ static void freeproc(struct proc *p);
 
 extern char trampoline[]; // trampoline.S
 
+// MLFQ 参数：Q0/Q1/Q2 的时间片（单位：时钟 tick）。
+static int mlfq_slice[NMLFQ] = { 2, 4, 8 };
+
+// 全局递加入队序号：同一优先级内 seq 小者先运行（FIFO）。
+static uint64 mlfq_seq_ctr = 0;
+
+uint64
+mlfq_next_seq(void)
+{
+  return __sync_add_and_fetch(&mlfq_seq_ctr, 1);
+}
+
+// 把 p 放到其当前优先级队列的队尾。调用者需持有 p->lock。
+void
+mlfq_enqueue(struct proc *p)
+{
+  p->mlfq_seq = mlfq_next_seq();
+}
+
 // helps ensure that wakeups of wait()ing
 // parents are not lost. helps obey the
 // memory model when using p->parent.
@@ -127,12 +146,36 @@ found:
   // 新进程最初没有 mmap 区域。
   memset(p->vmas, 0, sizeof(p->vmas));
 
+  // 任务一：跟踪/沙箱/定时器/MLFQ/CPU 亲和性/共享只读页的初始状态。
+  p->trace_mask = 0;
+  p->syscall_mask = 0;
+  safestrcpy(p->allowed_path, "-", sizeof(p->allowed_path));
+  p->alarm_interval = 0;
+  p->alarm_ticks = 0;
+  p->alarm_handler = 0;
+  p->alarm_active = 0;
+  memset(&p->alarm_tf, 0, sizeof(p->alarm_tf));
+  p->mlfq_level = 0;
+  p->mlfq_ticks = 0;
+  p->mlfq_seq = mlfq_next_seq();
+  p->pincpu = 0;
+  p->usyscall = 0;
+
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
     release(&p->lock);
     return 0;
   }
+
+  // 分配 USYSCALL 共享只读页：其中保存 pid，供 ugetpid() 直接读取。
+  if((p->usyscall = (struct usyscall *)kalloc()) == 0){
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+  memset(p->usyscall, 0, PGSIZE);
+  p->usyscall->pid = p->pid;
 
   // An empty user page table.
   p->pagetable = proc_pagetable(p);
@@ -160,6 +203,9 @@ freeproc(struct proc *p)
   if(p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;
+  if(p->usyscall)
+    kfree((void*)p->usyscall);
+  p->usyscall = 0;
   if(p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
@@ -172,6 +218,17 @@ freeproc(struct proc *p)
   p->xstate = 0;
   p->state = UNUSED;
   memset(p->vmas, 0, sizeof(p->vmas));
+  p->trace_mask = 0;
+  p->syscall_mask = 0;
+  p->allowed_path[0] = 0;
+  p->alarm_interval = 0;
+  p->alarm_ticks = 0;
+  p->alarm_handler = 0;
+  p->alarm_active = 0;
+  p->mlfq_level = 0;
+  p->mlfq_ticks = 0;
+  p->mlfq_seq = 0;
+  p->pincpu = 0;
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -205,6 +262,15 @@ proc_pagetable(struct proc *p)
     return 0;
   }
 
+  // map the USYSCALL page (read-only, shared with the kernel; ugetpid reads it).
+  if(mappages(pagetable, USYSCALL, PGSIZE,
+              (uint64)(p->usyscall), PTE_R | PTE_U) < 0){
+    uvmunmap(pagetable, TRAPFRAME, 1, 0);
+    uvmunmap(pagetable, TRAMPOLINE, 1, 0);
+    uvmfree(pagetable, 0);
+    return 0;
+  }
+
   return pagetable;
 }
 
@@ -213,6 +279,7 @@ proc_pagetable(struct proc *p)
 void
 proc_freepagetable(pagetable_t pagetable, uint64 sz)
 {
+  uvmunmap(pagetable, USYSCALL, 1, 0);
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
   uvmunmap(pagetable, TRAPFRAME, 1, 0);
   uvmfree(pagetable, sz);
@@ -230,6 +297,7 @@ userinit(void)
   p->cwd = namei("/");
 
   p->state = RUNNABLE;
+  mlfq_enqueue(p);
 
   release(&p->lock);
 }
@@ -291,6 +359,15 @@ kfork(void)
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
+  // 任务一：子进程继承父进程的 trace 掩码与沙箱策略。
+  np->trace_mask = p->trace_mask;
+  np->syscall_mask = p->syscall_mask;
+  safestrcpy(np->allowed_path, p->allowed_path, sizeof(np->allowed_path));
+
+  // 子进程是新进程：进入最高优先级队列 Q0。
+  np->mlfq_level = 0;
+  np->mlfq_ticks = 0;
+
   // increment reference counts on open file descriptors.
   for(i = 0; i < NOFILE; i++)
     if(p->ofile[i])
@@ -309,6 +386,7 @@ kfork(void)
 
   acquire(&np->lock);
   np->state = RUNNABLE;
+  mlfq_enqueue(np);
   release(&np->lock);
 
   return pid;
@@ -434,10 +512,15 @@ kwait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
+//
+// 任务一：MLFQ 调度。在所有 RUNNABLE 进程中选 (mlfq_level, mlfq_seq)
+// 最小的一个（同级按入队序号 FIFO）；绑定了 CPU（pincpu）的进程
+// 只能在其绑定的 CPU 上运行。
 void
 scheduler(void)
 {
   struct proc *p;
+  struct proc *best;
   struct cpu *c = mycpu();
 
   c->proc = 0;
@@ -451,28 +534,101 @@ scheduler(void)
     intr_off();
 
     int found = 0;
-    for(p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if(p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
+    int best_level = 0;
+    uint64 best_seq = 0;
+    best = 0;
 
+    for(p = proc; p < &proc[NPROC]; p++){
+      acquire(&p->lock);
+      if(p->state == RUNNABLE &&
+         (p->pincpu == 0 || p->pincpu == c)){
+        if(best == 0 ||
+           p->mlfq_level < best_level ||
+           (p->mlfq_level == best_level && p->mlfq_seq < best_seq)){
+          best = p;
+          best_level = p->mlfq_level;
+          best_seq = p->mlfq_seq;
+        }
+      }
+      release(&p->lock);
+    }
+
+    if(best != 0){
+      acquire(&best->lock);
+      if(best->state == RUNNABLE &&
+         (best->pincpu == 0 || best->pincpu == c)){
+        best->state = RUNNING;
+        c->proc = best;
+        swtch(&c->context, &best->context);
         // Process is done running for now.
         // It should have changed its p->state before coming back.
         c->proc = 0;
         found = 1;
       }
-      release(&p->lock);
+      release(&best->lock);
     }
-    if(found == 0) {
+
+    if(found == 0){
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
   }
+}
+
+// 时钟中断里调用：为当前运行进程记账（消耗 1 个 tick）。
+// 耗尽本级时间片后，高优先级进程下降一级，最低优先级进程留级轮转。
+// 返回 1 表示时间片已用完、调用者应让出 CPU。
+int
+mlfq_tick(struct proc *p)
+{
+  int expired = 0;
+
+  acquire(&p->lock);
+  if(p->state == RUNNING){
+    p->mlfq_ticks++;
+    if(p->mlfq_ticks >= mlfq_slice[p->mlfq_level]){
+      p->mlfq_ticks = 0;
+      if(p->mlfq_level < NMLFQ - 1)
+        p->mlfq_level++;
+      expired = 1;
+    }
+  }
+  release(&p->lock);
+  return expired;
+}
+
+// 周期性的优先级提升：把所有存活进程拉回 Q0 并清零已用时间片，
+// 防止低优先级队列里的进程被饿死。调用者持有 tickslock。
+void
+mlfq_boost(void)
+{
+  struct proc *p;
+
+  for(p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state == RUNNABLE || p->state == RUNNING || p->state == SLEEPING){
+      p->mlfq_level = 0;
+      p->mlfq_ticks = 0;
+      if(p->state == RUNNABLE)
+        p->mlfq_seq = mlfq_next_seq();
+    }
+    release(&p->lock);
+  }
+}
+
+// 设置指定进程的 MLFQ 优先级并重置其时间片计数。
+int
+mlfq_setprio(struct proc *p, int level)
+{
+  if(level < 0 || level >= NMLFQ)
+    return -1;
+  acquire(&p->lock);
+  p->mlfq_level = level;
+  p->mlfq_ticks = 0;
+  if(p->state == RUNNABLE)
+    p->mlfq_seq = mlfq_next_seq();
+  release(&p->lock);
+  return 0;
 }
 
 // Switch to scheduler.  Must hold only p->lock
@@ -509,6 +665,7 @@ yield(void)
   struct proc *p = myproc();
   acquire(&p->lock);
   p->state = RUNNABLE;
+  mlfq_enqueue(p);
   sched();
   release(&p->lock);
 }
@@ -593,6 +750,7 @@ wakeup(void *chan)
       acquire(&p->lock);
       if(p->state == SLEEPING && p->chan == chan) {
         p->state = RUNNABLE;
+        mlfq_enqueue(p);
       }
       release(&p->lock);
     }
@@ -614,6 +772,7 @@ kkill(int pid)
       if(p->state == SLEEPING){
         // Wake process from sleep().
         p->state = RUNNABLE;
+        mlfq_enqueue(p);
       }
       release(&p->lock);
       return 0;

@@ -1,7 +1,6 @@
-#ifdef LAB_MMAP
 typedef unsigned long size_t;
 typedef long int off_t;
-#endif
+
 struct buf;
 struct context;
 struct file;
@@ -13,9 +12,7 @@ struct sleeplock;
 struct stat;
 struct superblock;
 struct vma;
-#ifdef LAB_LOCK
 struct rwspinlock;
-#endif
 
 // bio.c
 void            binit(void);
@@ -68,6 +65,7 @@ void*           kalloc(void);
 void            kfree(void *);
 void            kaddref(void *);
 void            kinit(void);
+uint64          freemem(void);
 
 // log.c
 void            initlog(int, struct superblock*);
@@ -85,6 +83,7 @@ int             pipewrite(struct pipe*, uint64, int);
 int             printf(char*, ...) __attribute__ ((format (printf, 1, 2)));
 void            panic(char*) __attribute__((noreturn));
 void            printfinit(void);
+void            backtrace(void);
 
 // proc.c
 int             cpuid(void);
@@ -110,6 +109,11 @@ void            yield(void);
 int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
+int             mlfq_tick(struct proc*);
+void            mlfq_boost(void);
+void            mlfq_enqueue(struct proc*);
+uint64          mlfq_next_seq(void);
+int             mlfq_setprio(struct proc*, int);
 
 // swtch.S
 void            swtch(struct context*, struct context*);
@@ -122,7 +126,6 @@ void            release(struct spinlock*);
 void            push_off(void);
 void            pop_off(void);
 int             atomic_read4(int *addr);
-#ifdef LAB_LOCK
 void            freelock(struct spinlock*);
 void            initrwlock(struct rwspinlock*);
 void            read_acquire(struct rwspinlock*);
@@ -130,7 +133,8 @@ void            read_release(struct rwspinlock*);
 void            write_acquire(struct rwspinlock*);
 void            write_release(struct rwspinlock*);
 uint64          sys_rwlktest(void);
-#endif
+int             snprint_lock(char *buf, int sz, struct spinlock *lk);
+int             statslock(char *buf, int sz);
 
 // sleeplock.c
 void            acquiresleep(struct sleeplock*);
@@ -155,6 +159,12 @@ int             fetchstr(uint64, char*, int);
 int             fetchaddr(uint64, uint64*);
 void            syscall();
 
+// stats.c  (statistics 虚拟设备：kalloctest 读取锁竞争统计)
+void            statsinit(void);
+
+// sprintf.c
+int             snprintf(char*, unsigned long, const char*, ...);
+
 // trap.c
 extern uint     ticks;
 void            trapinit(void);
@@ -170,6 +180,7 @@ void            uartputc_sync(int);
 int             uartgetc(void);
 
 // vm.c
+extern pagetable_t kernel_pagetable;
 void            kvminit(void);
 void            kvminithart(void);
 void            kvmmap(pagetable_t, uint64, uint64, uint64, int);
@@ -189,12 +200,9 @@ int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, int);
 uint64          cowalloc(pte_t *);
-#if defined(LAB_PGTBL) || defined(SOL_MMAP)
 void            vmprint(pagetable_t);
-#endif
-#ifdef LAB_PGTBL
 pte_t*          pgpte(pagetable_t, uint64);
-#endif
+int             ksupercount(void);
 
 // mmap.c
 uint64          mmap_fault(pagetable_t, uint64, int);
@@ -215,39 +223,3 @@ void            virtio_disk_intr(void);
 
 // number of elements in fixed-size array
 #define NELEM(x) (sizeof(x)/sizeof((x)[0]))
-
-
-
-#ifdef LAB_PGTBL
-// vmcopyin.c
-int             copyin_new(pagetable_t, char *, uint64, uint64);
-int             copyinstr_new(pagetable_t, char *, uint64, uint64);
-#endif
-
-#ifdef LAB_LOCK
-// stats.c
-void            statsinit(void);
-void            statsinc(void);
-
-// sprintf.c
-int             snprintf(char*, unsigned long, const char*, ...);
-#endif
-
-#ifdef KCSAN
-void            kcsaninit();
-#endif
-
-#ifdef LAB_NET
-// pci.c
-void            pci_init();
-
-// e1000.c
-void            e1000_init(uint32 *);
-void            e1000_intr(void);
-int             e1000_transmit(char *, int);
-
-// net.c
-void            netinit(void);
-void            net_rx(char *buf, int len);
-
-#endif

@@ -1,7 +1,7 @@
 
-# To compile and run with a lab solution, set the lab name in conf/lab.mk
-# (e.g., LAB=util).  Run make grade to test solution with the lab's
-# grade script (e.g., grade-lab-util).
+# 操作系统设计与实践 期末综合实验（LAB=final，见 conf/lab.mk）
+# 构建：make qemu；清理：make clean。
+# 内核同时编入任务一（各次实验的机制与工具集）与任务四（mmap/COW）。
 
 -include conf/lab.mk
 
@@ -31,7 +31,9 @@ OBJS = \
   $K/sysfile.o \
   $K/kernelvec.o \
   $K/plic.o \
-  $K/virtio_disk.o
+  $K/virtio_disk.o \
+  $K/stats.o \
+  $K/sprintf.o
 
 OBJS_KCSAN = \
   $K/start.o \
@@ -44,13 +46,6 @@ ifdef KCSAN
 OBJS_KCSAN += \
 	$K/kcsan.o
 endif
-
-ifeq ($(LAB),lock)
-OBJS += \
-	$K/stats.o\
-	$K/sprintf.o
-endif
-
 
 ifeq ($(LAB),net)
 OBJS += \
@@ -95,6 +90,10 @@ ifdef LAB
 LABUPPER = $(shell echo $(LAB) | tr a-z A-Z)
 XCFLAGS += -DSOL_$(LABUPPER) -DLAB_$(LABUPPER)
 endif
+
+# 期末综合实验(final)：任务一(工具集/COW/分配器/读写锁/MLFQ/大文件/符号链接) + 任务四(mmap)
+# 同时打开各实验分支用到的条件编译宏，使全部功能都编入同一内核。
+XCFLAGS += -DLAB_MMAP -DLAB_LOCK -DLAB_PGTBL -DLAB_UTIL -DLAB_SYSCALL -DLAB_TRAPS -DLAB_FS
 
 CFLAGS += $(XCFLAGS)
 CFLAGS += -MD
@@ -144,11 +143,7 @@ $K/%.o: $K/%.S
 tags: $(OBJS)
 	etags kernel/*.S kernel/*.c
 
-ULIB = $U/ulib.o $U/usys.o $U/printf.o $U/umalloc.o
-
-ifeq ($(LAB),lock)
-ULIB += $U/statistics.o
-endif
+ULIB = $U/ulib.o $U/usys.o $U/printf.o $U/umalloc.o $U/statistics.o
 
 _%: %.o $(ULIB) $U/user.ld
 	$(LD) $(LDFLAGS) -T $U/user.ld -o $@ $< $(ULIB)
@@ -198,94 +193,32 @@ UPROGS=\
 	$U/_dorphan\
 	$U/_mmaptest\
 	$U/_mmapdemo\
-
-
-ifeq ($(LAB),util)
-UPROGS += \
 	$U/_sleep\
 	$U/_sixfive\
-	$U/_find
-endif
-### ENDIF
-
-
-ifeq ($(LAB),syscall)
-UPROGS += \
+	$U/_memdump\
+	$U/_find\
 	$U/_attack\
-	$U/_secret
-endif
-
-ifeq ($(LAB),traps)
-UPROGS += \
+	$U/_secret\
+	$U/_alarmtest\
+	$U/_bttest\
 	$U/_call\
-	$U/_bttest
-endif
-
-ifeq ($(LAB),lazy)
-UPROGS += \
-	$U/_lazytests
-endif
-
-ifeq ($(LAB),cow)
-UPROGS += \
-	$U/_cowtest
-endif
-
-ifeq ($(LAB),thread)
-UPROGS += \
-	$U/_uthread
-
-$U/uthread_switch.o : $U/uthread_switch.S
-	$(CC) $(CFLAGS) -c -o $U/uthread_switch.o $U/uthread_switch.S
-
-$U/_uthread: $U/uthread.o $U/uthread_switch.o $(ULIB)
-	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $U/_uthread $U/uthread.o $U/uthread_switch.o $(ULIB)
-	$(OBJDUMP) -S $U/_uthread > $U/uthread.asm
-
-ph: notxv6/ph.c
-	gcc -o ph -g -O2 $(XCFLAGS) notxv6/ph.c -pthread
-
-barrier: notxv6/barrier.c
-	gcc -o barrier -g -O2 $(XCFLAGS) notxv6/barrier.c -pthread
-endif
-
-ifeq ($(LAB),pgtbl)
-UPROGS += \
-	$U/_pgtbltest
-endif
-
-ifeq ($(LAB),lock)
-UPROGS += \
+	$U/_cowtest\
+	$U/_pgtbltest\
+	$U/_ksupertest\
 	$U/_kalloctest\
+	$U/_rwlktest\
 	$U/_stats\
-	$U/_rwlktest
-endif
+	$U/_bigfile\
+	$U/_symlinktest\
+	$U/_tracetest\
+	$U/_sysinfotest\
+	$U/_mlfqtest\
+	$U/_sandbox
 
-ifeq ($(LAB),fs)
-UPROGS += \
-	$U/_bigfile
-endif
-
-
-ifeq ($(LAB),mmap)
-UPROGS += \
-	$U/_mmaptest
-endif
-
-ifeq ($(LAB),net)
-UPROGS += \
-	$U/_nettest
-endif
-
-UEXTRA=
-ifeq ($(LAB),util)
-	UEXTRA += user/findtest.sh
-	UEXTRA += user/sixfive.txt
-	UPROGS += $U/_memdump
-endif
-ifeq ($(LAB),syscall)
-	UEXTRA += user/exec.sh
-endif
+UEXTRA=\
+	user/findtest.sh\
+	user/sixfive.txt\
+	user/exec.sh
 
 fs.img: mkfs/mkfs README $(UEXTRA) $(UPROGS)
 	mkfs/mkfs fs.img README $(UEXTRA) $(UPROGS)
@@ -309,15 +242,7 @@ GDBPORT = $(shell expr `id -u` % 5000 + 25000)
 QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
 	then echo "-gdb tcp::$(GDBPORT)"; \
 	else echo "-s -p $(GDBPORT)"; fi)
-ifndef CPUS
-CPUS := 3
-endif
-ifeq ($(LAB),fs)
-CPUS := 1
-endif
-ifeq ($(LAB),lock)
 CPUS := 4
-endif
 
 FWDPORT1 = $(shell expr `id -u` % 5000 + 25999)
 FWDPORT2 = $(shell expr `id -u` % 5000 + 30999)
@@ -353,22 +278,8 @@ SERVERPORT = $(shell expr `id -u` % 5000 + 25099)
 
 endif
 
-##
-##  FOR testing lab grading script
-##
-
-ifneq ($(V),@)
-GRADEFLAGS += -v
-endif
-
 print-gdbport:
 	@echo $(GDBPORT)
-
-grade:
-	@echo $(MAKE) clean
-	@$(MAKE) clean || \
-          (echo "'make clean' failed.  HINT: Do you have another running instance of xv6?" && exit 1)
-	./grade-lab-$(LAB) $(GRADEFLAGS)
 
 ##
 ## FOR submissions
@@ -399,7 +310,7 @@ submit-check:
 zipball: clean submit-check
 	git archive --verbose --format zip --output lab.zip HEAD
 
-.PHONY: zipball clean grade submit-check check-qemu-version
+.PHONY: zipball clean submit-check check-qemu-version
 
 QEMU_VERSION := $(shell $(QEMU) --version | head -n 1 | sed -E 's/^QEMU emulator version ([0-9]+\.[0-9]+)\..*/\1/')
 check-qemu-version:

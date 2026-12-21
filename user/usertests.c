@@ -2678,7 +2678,9 @@ lazy_copy(char *s)
   // read() and write() to these addresses should fail.
   unsigned long bad[] = {
     0x3fffffc000,
-    0x3fffffd000,
+#ifndef LAB_PGTBL
+    0x3fffffd000,   // uses for syscall page
+#endif
     0x3fffffe000,
     0x3ffffff000,
     0x4000000000,

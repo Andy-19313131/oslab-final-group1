@@ -57,11 +57,12 @@ kvmmake(void)
 // add a mapping to the kernel page table.
 // only used when booting.
 // does not flush TLB or enable paging.
+static void kvm_mappages(pagetable_t, uint64, uint64, uint64, int);
+
 void
 kvmmap(pagetable_t kpgtbl, uint64 va, uint64 pa, uint64 sz, int perm)
 {
-  if(mappages(kpgtbl, va, sz, pa, perm) != 0)
-    panic("kvmmap");
+  kvm_mappages(kpgtbl, va, pa, sz, perm);
 }
 
 // Initialize the kernel_pagetable, shared by all CPUs.
@@ -537,4 +538,141 @@ ismapped(pagetable_t pagetable, uint64 va)
   if(pte == 0)
     return 0;
   return (*pte & PTE_V) != 0;
+}
+
+// ---- 任务一：内核超级页 (2MiB)、PTE 查询与页表打印 ----
+
+static int
+pte_is_leaf(pte_t pte)
+{
+  return (pte & (PTE_R | PTE_W | PTE_X)) != 0;
+}
+
+// 返回映射 va 的 level-1 PTE 指针（alloc!=0 时按需分配 level-1 页表页）。
+// 遇到 level-2 叶子（1GiB 页，本内核不使用）返回 0。
+static pte_t *
+superwalk(pagetable_t pagetable, uint64 va, int alloc)
+{
+  if(va >= MAXVA)
+    panic("superwalk");
+
+  pte_t *l2pte = &pagetable[PX(2, va)];
+  if(*l2pte & PTE_V){
+    if(pte_is_leaf(*l2pte))
+      return 0;
+    pagetable = (pagetable_t)PTE2PA(*l2pte);
+  } else {
+    if(!alloc)
+      return 0;
+    pagetable = (pagetable_t)kalloc();
+    if(pagetable == 0)
+      return 0;
+    memset(pagetable, 0, PGSIZE);
+    *l2pte = PA2PTE(pagetable) | PTE_V;
+  }
+  return &pagetable[PX(1, va)];
+}
+
+// 在 level-1 建立叶子 PTE：一个 PTE 覆盖 2MiB 物理区域。
+static int
+kvm_supermappage(pagetable_t kpgtbl, uint64 va, uint64 pa, int perm)
+{
+  if((va % SUPERPGSIZE) != 0 || (pa % SUPERPGSIZE) != 0)
+    return -1;
+
+  pte_t *pte = superwalk(kpgtbl, va, 1);
+  if(pte == 0)
+    return -1;
+  if(*pte & PTE_V)
+    panic("kvm_supermappage: remap");
+
+  *pte = PA2PTE(pa) | perm | PTE_V;
+  return 0;
+}
+
+// 内核页表专用映射：va 与 pa 均 2MiB 对齐且剩余空间不小于 2MiB 时
+// 用 2MiB 超级页；不满足的对齐首尾部分回退到 4KiB 页逐页映射。
+// 用户页表仍由 mappages() 逐页映射，不受影响。
+static void
+kvm_mappages(pagetable_t kpgtbl, uint64 va, uint64 pa, uint64 sz, int perm)
+{
+  while(sz > 0){
+    if((va % SUPERPGSIZE) == 0 && (pa % SUPERPGSIZE) == 0 &&
+       sz >= SUPERPGSIZE){
+      if(kvm_supermappage(kpgtbl, va, pa, perm) != 0)
+        panic("kvmmap");
+      va += SUPERPGSIZE;
+      pa += SUPERPGSIZE;
+      sz -= SUPERPGSIZE;
+    } else {
+      if(mappages(kpgtbl, va, PGSIZE, pa, perm) != 0)
+        panic("kvmmap");
+      va += PGSIZE;
+      pa += PGSIZE;
+      sz -= PGSIZE;
+    }
+  }
+}
+
+// 返回用户页表中 va 对应的 PTE 指针；未映射返回 0。
+pte_t *
+pgpte(pagetable_t pagetable, uint64 va)
+{
+  if(va >= MAXVA)
+    return 0;
+  pte_t *pte = walk(pagetable, va, 0);
+  if(pte == 0 || (*pte & PTE_V) == 0)
+    return 0;
+  return pte;
+}
+
+static void
+vmprintwalk(pagetable_t pagetable, int level, uint64 va_prefix)
+{
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+    if((pte & PTE_V) == 0)
+      continue;
+
+    uint64 va = va_prefix | ((uint64)i << PXSHIFT(level));
+    uint64 pa = PTE2PA(pte);
+
+    for(int depth = 0; depth < 3 - level; depth++)
+      printf(" ..");
+    printf("%p: pte %p pa %p\n",
+           (void *)va, (void *)pte, (void *)pa);
+
+    if(level > 0 && !pte_is_leaf(pte))
+      vmprintwalk((pagetable_t)pa, level - 1, va);
+  }
+}
+
+// 打印页表的三级树形结构：每深一级多一个 " .." 缩进。
+void
+vmprint(pagetable_t pagetable)
+{
+  printf("page table %p\n", (void *)pagetable);
+  vmprintwalk(pagetable, 2, 0);
+}
+
+// 统计内核页表中 2MiB 超级页（level-1 叶子 PTE）的数量。
+int
+ksupercount(void)
+{
+  int count = 0;
+
+  if(kernel_pagetable == 0)
+    return 0;
+  for(int i = 0; i < 512; i++){
+    pte_t pte = kernel_pagetable[i];
+    if((pte & PTE_V) && !pte_is_leaf(pte)){
+      pagetable_t l1 = (pagetable_t)PTE2PA(pte);
+      for(int j = 0; j < 512; j++){
+        pte_t p1 = l1[j];
+        if((p1 & PTE_V) && pte_is_leaf(p1))
+          count++;
+      }
+    }
+  }
+  return count;
 }

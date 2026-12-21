@@ -336,6 +336,15 @@ r_ra()
   return x;
 }
 
+// read the frame pointer (s0), used by backtrace()
+static inline uint64
+r_fp()
+{
+  uint64 x;
+  asm volatile("mv %0, s0" : "=r" (x) );
+  return x;
+}
+
 // flush the TLB.
 static inline void
 sfence_vma()
@@ -354,6 +363,11 @@ typedef uint64 *pagetable_t; // 512 PTEs
 
 #define PGROUNDUP(sz)  (((sz)+PGSIZE-1) & ~(PGSIZE-1))
 #define PGROUNDDOWN(a) (((a)) & ~(PGSIZE-1))
+
+// 2MiB superpage (Sv39 level-1 leaf), used by kernel super pages (ksuper).
+#define SUPERPGSIZE (2L * 1024 * 1024)
+#define SUPERPGROUNDUP(a) (((a) + SUPERPGSIZE - 1) & ~(SUPERPGSIZE - 1))
+#define SUPERPGROUNDDOWN(a) ((a) & ~(SUPERPGSIZE - 1))
 
 #define PTE_V (1L << 0) // valid
 #define PTE_R (1L << 1)
